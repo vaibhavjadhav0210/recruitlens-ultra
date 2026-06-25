@@ -1,0 +1,55 @@
+team_name: "RecruitLens-Ultra"
+
+primary_contact:
+  name: "Vaibhav"
+  email: "your-email@example.com"
+  phone: "+91-XXXXXXXXXX"
+
+team_members:
+  - name: "Vaibhav"
+    email: "your-email@example.com"
+    role: "Team Lead & Full Stack AI Engineer"
+
+github_repo: "https://github.com/YOUR_USERNAME/recruitlens-ultra"
+sandbox_link: "https://huggingface.co/spaces/YOUR_USERNAME/recruitlens-ultra"
+reproduce_command: "python rank.py --candidates candidates.jsonl --out submission.csv"
+
+compute:
+  platform: "Windows 11 Local Machine"
+  cpu_cores: 12
+  ram_gb: 16
+  python_version: "3.10"
+  os: "Windows 11"
+  uses_gpu_for_inference: false
+  has_network_during_ranking: false
+  pre_computation_required: false
+  pre_computation_time_minutes: 0
+
+ai_tools_used:
+  - "Claude"
+
+ai_usage_summary: |
+  Used Claude for architecture design, signal weight rationale, and code review.
+  All scoring logic, honeypot detection, behavioral signal integration, and pipeline
+  code was engineered by the team based on deep analysis of the JD and dataset schema.
+  No candidate data was fed to any external LLM.
+  Ranking runs entirely offline with no API calls. TF-IDF vectorization used for semantic
+  similarity — no GPU or embedding models required during ranking.
+
+methodology_summary: |
+  RecruitLens Ultra is a 7-signal weighted ranking engine with 5-check honeypot detection.
+  Skills matching uses a trust multiplier combining endorsements, usage duration, and
+  Redrob platform assessment scores — catching keyword stuffers the JD warns about.
+  Behavioral signals from all 23 Redrob fields act as an availability multiplier —
+  down-weighting great-on-paper candidates who are unreachable (per JD explicit guidance).
+  Career scoring penalizes consulting-only backgrounds and pure research roles as the JD
+  requests. Experience fit uses a bell-curve centred on 5-9 years. Semantic fit uses
+  TF-IDF with bigrams over the full candidate text blob. Runtime: ~2-3 minutes for 100K
+  candidates on CPU with no network access.
+
+declarations:
+  read_submission_spec: true
+  code_is_original_work: true
+  no_collusion: true
+  honeypot_check_done: true
+  reproduction_tested: true
