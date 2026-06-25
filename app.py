@@ -38,6 +38,11 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+# Initialize session state keys safely.
+for _key in ["ranked", "ranked_upload", "meta", "meta_upload", "all_candidates", "uploaded_candidates"]:
+    if _key not in st.session_state:
+        st.session_state[_key] = None
+
 st.markdown(
     """
     <style>
@@ -304,7 +309,7 @@ def show_candidate_cards(ranked: list[dict], limit: int = 10) -> None:
 
 
 def active_ranked() -> list[dict] | None:
-    return st.session_state.get("ranked") or st.session_state.get("ranked_upload")
+    return st.session_state.get("ranked", None) or st.session_state.get("ranked_upload", None)
 
 
 col_logo, col_title = st.columns([1, 7])
@@ -373,7 +378,8 @@ with tab1:
 
     if sample_candidates:
         st.success(f"Pre-loaded {len(sample_candidates)} sample candidates.")
-        st.session_state.setdefault("all_candidates", sample_candidates)
+        if st.session_state.get("all_candidates", None) is None:
+            st.session_state["all_candidates"] = sample_candidates
         if st.button("Rank Sample Candidates", type="primary", use_container_width=True):
             with st.spinner("Running RecruitLens Ultra pipeline..."):
                 ranked, meta = run_pipeline(sample_candidates, custom_weights, filters)
@@ -386,9 +392,9 @@ with tab1:
     else:
         st.info("Upload candidates in the Upload & Rank tab, or add sample_candidates.json.")
 
-    ranked = st.session_state.get("ranked")
+    ranked = st.session_state.get("ranked", None)
     if ranked:
-        meta = st.session_state.get("meta", {})
+        meta = st.session_state.get("meta", None) or {}
         if meta.get("nl_filters"):
             st.info(f"NL Search applied: {meta['nl_filters']} -> {meta.get('filtered', 0)} matches before honeypot removal")
 
@@ -440,11 +446,11 @@ with tab2:
         except Exception as exc:
             st.error(f"Error loading file: {exc}")
 
-    if "uploaded_candidates" in st.session_state:
+    if st.session_state.get("uploaded_candidates", None) is not None:
         if st.button("Rank Uploaded Candidates", type="primary"):
             with st.spinner("Ranking uploaded candidates..."):
                 ranked_upload, meta_upload = run_pipeline(
-                    st.session_state["uploaded_candidates"],
+                    st.session_state.get("uploaded_candidates", None),
                     custom_weights,
                     filters,
                 )
@@ -455,9 +461,9 @@ with tab2:
             else:
                 st.warning("No candidates matched the current filters.")
 
-    ranked_upload = st.session_state.get("ranked_upload")
+    ranked_upload = st.session_state.get("ranked_upload", None)
     if ranked_upload:
-        meta_upload = st.session_state.get("meta_upload", {})
+        meta_upload = st.session_state.get("meta_upload", None) or {}
         if meta_upload.get("nl_filters"):
             st.info(f"NL Search applied: {meta_upload['nl_filters']} -> {meta_upload.get('filtered', 0)} matches before honeypot removal")
         show_candidate_cards(ranked_upload, 10)
@@ -510,7 +516,7 @@ with tab4:
     st.markdown("### Skill Gap Analysis")
     st.markdown("What skills does the candidate pool have compared with the JD?")
 
-    all_candidates = st.session_state.get("all_candidates")
+    all_candidates = st.session_state.get("all_candidates", None)
     if all_candidates:
         gap = analyze_skill_gap(all_candidates)
         st.caption(f"Candidates analyzed: {gap['total_candidates_analyzed']}")
