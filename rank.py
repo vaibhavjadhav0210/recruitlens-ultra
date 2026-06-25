@@ -32,6 +32,18 @@ from modules.aggregator import compute_final_score
 from modules.reasoner import generate_reasoning
 
 
+def candidate_sort_id(candidate_id: str) -> int:
+    try:
+        return int(candidate_id.split('_')[1])
+    except (IndexError, ValueError):
+        return 10**12
+
+
+def submission_sort_key(result: dict) -> tuple[float, int]:
+    # Match the precision written to CSV so rounded ties are deterministic.
+    return (-round(float(result['score']), 4), candidate_sort_id(result['candidate_id']))
+
+
 def main():
     parser = argparse.ArgumentParser(description='RecruitLens Ultra Ranker')
     parser.add_argument('--candidates', required=True, help='Path to candidates.jsonl')
@@ -105,7 +117,8 @@ def main():
     # -----------------------------------------------------------------------
     print("\n📋 Selecting top 100 candidates...")
     valid_results = [r for r in results if not r['is_honeypot']]
-    valid_results.sort(key=lambda x: x['score'], reverse=True)
+    # Sort by rounded score descending, then candidate_id ascending for deterministic submission tie-breaking.
+    valid_results.sort(key=submission_sort_key)
     top_100 = valid_results[:100]
 
     # -----------------------------------------------------------------------
@@ -131,6 +144,8 @@ def main():
     for i in range(1, len(top_100)):
         if top_100[i]['score'] > top_100[i-1]['score']:
             top_100[i]['score'] = top_100[i-1]['score']
+    # Re-sort to maintain correct tie-breaking order after any fixup
+    top_100.sort(key=submission_sort_key)
 
     # -----------------------------------------------------------------------
     # STAGE 7: Write submission CSV
@@ -147,7 +162,7 @@ def main():
                 result['candidate_id'],
                 rank_num,
                 f"{result['score']:.4f}",
-                result['reasoning']
+                result.get('reasoning', '')
             ])
 
     elapsed = time.time() - start_time

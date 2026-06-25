@@ -1,54 +1,106 @@
-# validate_submission.py
-"""
-Validates submission.csv against hackathon requirements.
-Run: python validate_submission.py submission.csv
-"""
+#!/usr/bin/env python3
 import csv
+import re
 import sys
+from pathlib import Path
 
-def validate(path):
+REQUIRED_HEADER = ["candidate_id", "rank", "score", "reasoning"]
+CANDIDATE_ID_PATTERN = re.compile(r"^CAND_[0-9]{7}$")
+EXPECTED_DATA_ROWS = 100
+
+def validate_submission(csv_path):
     errors = []
-    with open(path, newline='', encoding='utf-8') as f:
-        reader = csv.DictReader(f)
-        rows = list(reader)
+    path = Path(csv_path)
+    try:
+        with open(path, "r", encoding="utf-8", newline="") as f:
+            reader = csv.reader(f)
+            try:
+                header = next(reader)
+            except StopIteration:
+                errors.append("File is empty.")
+                return errors
+            if header != REQUIRED_HEADER:
+                errors.append(f"Header must be exactly: {','.join(REQUIRED_HEADER)}")
+            data_rows = []
+            for row in reader:
+                if any(cell.strip() for cell in row):
+                    data_rows.append(row)
+    except OSError as e:
+        errors.append(f"Cannot read file: {e}")
+        return errors
 
-    # Check column names
-    required_cols = {'candidate_id', 'rank', 'score', 'reasoning'}
-    actual_cols = set(reader.fieldnames or [])
-    missing = required_cols - actual_cols
+    n = len(data_rows)
+    if n != EXPECTED_DATA_ROWS:
+        errors.append(f"Expected 100 data rows, found {n}.")
+
+    seen_ids = set()
+    seen_ranks = set()
+    by_rank = []
+
+    for i, cells in enumerate(data_rows):
+        row_num = i + 2
+        if len(cells) != 4:
+            errors.append(f"Row {row_num}: expected 4 columns, got {len(cells)}.")
+            continue
+        row = dict(zip(REQUIRED_HEADER, cells))
+        cid = row["candidate_id"].strip()
+        rank_s = row["rank"].strip()
+        score_s = row["score"].strip()
+
+        if not CANDIDATE_ID_PATTERN.match(cid):
+            errors.append(f"Row {row_num}: bad candidate_id '{cid}'.")
+        elif cid in seen_ids:
+            errors.append(f"Row {row_num}: duplicate candidate_id '{cid}'.")
+        else:
+            seen_ids.add(cid)
+
+        try:
+            rank = int(rank_s)
+            if not 1 <= rank <= 100:
+                errors.append(f"Row {row_num}: rank {rank} out of range.")
+            elif rank in seen_ranks:
+                errors.append(f"Row {row_num}: duplicate rank {rank}.")
+            else:
+                seen_ranks.add(rank)
+        except ValueError:
+            errors.append(f"Row {row_num}: rank must be integer.")
+            rank = None
+
+        try:
+            score = float(score_s)
+        except ValueError:
+            errors.append(f"Row {row_num}: score must be float.")
+            score = None
+
+        if rank is not None and score is not None and cid:
+            by_rank.append((rank, score, cid))
+
+    missing = set(range(1, 101)) - seen_ranks
     if missing:
-        errors.append(f"Missing columns: {missing}")
+        errors.append(f"Missing ranks: {sorted(missing)}")
 
-    if len(rows) != 100:
-        errors.append(f"Row count: expected 100, got {len(rows)}")
+    by_rank.sort(key=lambda x: x[0])
+    for i in range(len(by_rank) - 1):
+        r1, s1, c1 = by_rank[i]
+        r2, s2, c2 = by_rank[i + 1]
+        if s1 < s2:
+            errors.append(f"Score not non-increasing: rank {r1} ({s1}) < rank {r2} ({s2}).")
+        if s1 == s2 and c1 > c2:
+            errors.append(f"Tie-break failed at ranks {r1},{r2}: {c1} > {c2}.")
 
-    ranks = [int(r['rank']) for r in rows]
-    if ranks != list(range(1, 101)):
-        errors.append(f"Ranks are not 1-100 in order. Got: {ranks[:5]}...")
+    return errors
 
-    scores = [float(r['score']) for r in rows]
-    for i in range(1, len(scores)):
-        if scores[i] > scores[i-1] + 0.0001:
-            errors.append(f"Score not non-increasing at rank {i+1}: {scores[i]} > {scores[i-1]}")
-            break
-
-    ids = [r['candidate_id'] for r in rows]
-    if len(ids) != len(set(ids)):
-        errors.append("Duplicate candidate_ids found!")
-
-    for r in rows:
-        if not r.get('reasoning','').strip():
-            errors.append(f"Empty reasoning for rank {r['rank']}")
-            break
-
-    if errors:
-        print("❌ VALIDATION FAILED:")
-        for e in errors:
-            print(f"  - {e}")
+def main():
+    if len(sys.argv) != 2:
+        print("Usage: python validate_submission.py <file>.csv")
         sys.exit(1)
-    else:
-        print("✅ submission.csv is VALID!")
-        print(f"   Rows: {len(rows)}, Ranks: 1-100, Scores: {scores[0]:.4f} → {scores[-1]:.4f}")
+    errors = validate_submission(sys.argv[1])
+    if errors:
+        print(f"Validation failed ({len(errors)} issues):")
+        for e in errors:
+            print(f"- {e}")
+        sys.exit(1)
+    print("Submission is valid.")
 
-if __name__ == '__main__':
-    validate(sys.argv[1] if len(sys.argv) > 1 else 'submission.csv')
+if __name__ == "__main__":
+    main()

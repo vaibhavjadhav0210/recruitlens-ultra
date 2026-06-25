@@ -1,479 +1,689 @@
 # app.py
 """
-RecruitLens Ultra — Streamlit Demo UI
-Deploy on HuggingFace Spaces for the sandbox link requirement.
+RecruitLens Ultra - Premium Streamlit Demo UI
+India.Runs Hackathon | Data & AI Challenge: Intelligent Candidate Discovery
+Team: V4Vin
 """
 
-import streamlit as st
-import pandas as pd
 import json
-import plotly.graph_objects as go
-import plotly.express as px
-from io import StringIO
 import sys
+from io import BytesIO
 from pathlib import Path
 
-# Add modules to path
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
+
 sys.path.insert(0, str(Path(__file__).parent))
 
-from modules.honeypot import check_honeypot
-from modules.skill_scorer import compute_skill_score
-from modules.career_scorer import compute_career_score
-from modules.experience_scorer import compute_experience_score
+from modules.aggregator import WEIGHTS
 from modules.behavioral_scorer import compute_behavioral_score
-from modules.location_scorer import compute_location_score
+from modules.career_scorer import compute_career_score
 from modules.education_scorer import compute_education_score
-from modules.semantic_scorer import build_tfidf_scorer
-from modules.aggregator import compute_final_score, WEIGHTS
+from modules.experience_scorer import compute_experience_score
+from modules.honeypot import check_honeypot
+from modules.location_scorer import compute_location_score
+from modules.nl_search import apply_nl_filters, parse_nl_query
 from modules.reasoner import generate_reasoning
+from modules.semantic_scorer import build_tfidf_scorer
+from modules.skill_gap import analyze_skill_gap
+from modules.skill_scorer import compute_skill_score
 
-# =============================================
-# PAGE CONFIG
-# =============================================
+
 st.set_page_config(
-    page_title="RecruitLens Ultra",
+    page_title="RecruitLens Ultra - V4Vin",
     page_icon="🎯",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="expanded",
 )
 
-# =============================================
-# CUSTOM CSS
-# =============================================
-st.markdown("""
-<style>
-    .main { background-color: #0a0a0f; }
-    .stApp { background: linear-gradient(135deg, #0a0a0f 0%, #0d1117 100%); }
-    .metric-card {
-        background: linear-gradient(135deg, #1a1a2e, #16213e);
-        border: 1px solid #0f3460;
-        border-radius: 12px;
-        padding: 16px;
-        margin: 8px 0;
-    }
-    .candidate-card {
-        background: linear-gradient(135deg, #0d1117, #161b22);
-        border: 1px solid #30363d;
-        border-radius: 16px;
-        padding: 20px;
-        margin: 10px 0;
-        transition: all 0.3s ease;
-    }
-    .candidate-card:hover {
-        border-color: #7c3aed;
-        box-shadow: 0 0 20px rgba(124, 58, 237, 0.2);
-    }
-    .rank-badge {
-        font-size: 28px;
-        font-weight: 900;
-        background: linear-gradient(135deg, #7c3aed, #3b82f6);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
-    }
-    .honeypot-badge {
-        background: #7f1d1d;
-        color: #fca5a5;
-        padding: 2px 8px;
-        border-radius: 6px;
-        font-size: 11px;
-    }
-    h1 { color: #e2e8f0 !important; }
-    h2, h3 { color: #cbd5e1 !important; }
-    .stTab { color: #94a3b8; }
-</style>
-""", unsafe_allow_html=True)
+st.markdown(
+    """
+    <style>
+        .stApp {
+            background: linear-gradient(135deg, #0a0a0f 0%, #0d1117 100%);
+        }
+        h1, h2, h3 {
+            color: #e2e8f0 !important;
+            letter-spacing: 0;
+        }
+        .rl-subtitle {
+            color: #94a3b8;
+            font-size: 1rem;
+            margin-top: -0.7rem;
+        }
+        .score-pill {
+            display: inline-block;
+            min-width: 72px;
+            padding: 3px 8px;
+            border-radius: 7px;
+            background: #111827;
+            border: 1px solid #374151;
+            color: #e5e7eb;
+            text-align: center;
+            font-weight: 700;
+        }
+        .small-muted {
+            color: #94a3b8;
+            font-size: 0.9rem;
+        }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
-# =============================================
-# HEADER
-# =============================================
-col_logo, col_title = st.columns([1, 5])
+
+def candidate_sort_id(candidate_id: str) -> int:
+    try:
+        return int(candidate_id.split("_", 1)[1])
+    except (IndexError, ValueError, AttributeError):
+        return 10**12
+
+
+def sort_ranked_for_export(ranked: list[dict]) -> list[dict]:
+    """Sort by the score precision used in CSV so validator tie-breaks pass."""
+    return sorted(
+        ranked,
+        key=lambda r: (
+            -round(float(r["score"]), 4),
+            candidate_sort_id(r["candidate"]["candidate_id"]),
+        ),
+    )
+
+
+def build_submission_frame(ranked: list[dict]) -> pd.DataFrame:
+    rows = []
+    for i, result in enumerate(sort_ranked_for_export(ranked)[:100], start=1):
+        candidate = result["candidate"]
+        rounded_score = round(float(result["score"]), 4)
+        rows.append(
+            {
+                "candidate_id": candidate["candidate_id"],
+                "rank": i,
+                "score": f"{rounded_score:.4f}",
+                "reasoning": generate_reasoning(
+                    candidate,
+                    rounded_score,
+                    result["scores"],
+                    i,
+                ),
+            }
+        )
+    return pd.DataFrame(rows, columns=["candidate_id", "rank", "score", "reasoning"])
+
+
+def dataframe_to_xlsx(df: pd.DataFrame) -> bytes:
+    buffer = BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        df.to_excel(writer, index=False, sheet_name="submission")
+    return buffer.getvalue()
+
+
+def parse_uploaded_candidates(uploaded_file) -> list[dict]:
+    content = uploaded_file.read().decode("utf-8")
+    if uploaded_file.name.endswith(".jsonl"):
+        return [json.loads(line) for line in content.splitlines() if line.strip()]
+    data = json.loads(content)
+    return [data] if isinstance(data, dict) else data
+
+
+def load_sample_candidates() -> list[dict] | None:
+    for path in (Path("sample_candidates.json"), Path("hf_space/sample_candidates.json")):
+        if path.exists():
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+    return None
+
+
+def score_candidate(candidate: dict, semantic_scores: dict, weights: dict) -> dict:
+    cid = candidate["candidate_id"]
+    scores = {
+        "skill": compute_skill_score(candidate),
+        "semantic": semantic_scores.get(cid, 0.0),
+        "behavioral": compute_behavioral_score(candidate),
+        "career": compute_career_score(candidate),
+        "experience": compute_experience_score(candidate),
+        "location": compute_location_score(candidate),
+        "education": compute_education_score(candidate),
+    }
+    final = sum(weights[k] * scores[k] for k in weights)
+    return {"candidate": candidate, "score": final, "scores": scores, "cid": cid}
+
+
+def run_pipeline(candidates_data: list[dict], weights: dict, filters: dict) -> tuple[list[dict], dict]:
+    filtered = []
+    for candidate in candidates_data:
+        profile = candidate.get("profile", {})
+        signals = candidate.get("redrob_signals", {})
+        if profile.get("years_of_experience", 0) < filters["min_yoe"]:
+            continue
+        if signals.get("notice_period_days", 60) > filters["max_notice"]:
+            continue
+        if filters["only_otw"] and not signals.get("open_to_work_flag", False):
+            continue
+        if filters["only_india"] and profile.get("country", "").lower() not in ("india", ""):
+            continue
+        filtered.append(candidate)
+
+    nl_filters = {}
+    if filters["nl_query"].strip():
+        nl_filters = parse_nl_query(filters["nl_query"])
+        filtered = apply_nl_filters(filtered, nl_filters)
+
+    if not filtered:
+        return [], {
+            "filtered": 0,
+            "honeypots": 0,
+            "nl_filters": nl_filters,
+            "input": len(candidates_data),
+        }
+
+    semantic_scores = build_tfidf_scorer(filtered)
+    scored = []
+    honeypot_count = 0
+
+    for candidate in filtered:
+        is_honeypot, _ = check_honeypot(candidate)
+        if is_honeypot:
+            honeypot_count += 1
+            continue
+        scored.append(score_candidate(candidate, semantic_scores, weights))
+
+    scored = sort_ranked_for_export(scored)
+    return scored, {
+        "filtered": len(filtered),
+        "honeypots": honeypot_count,
+        "nl_filters": nl_filters,
+        "input": len(candidates_data),
+    }
+
+
+def show_downloads(ranked: list[dict], key_prefix: str) -> None:
+    df = build_submission_frame(ranked)
+    col_csv, col_xlsx = st.columns(2)
+    with col_csv:
+        st.download_button(
+            "Download submission.csv",
+            df.to_csv(index=False),
+            file_name="submission.csv",
+            mime="text/csv",
+            use_container_width=True,
+            key=f"{key_prefix}_csv",
+        )
+    with col_xlsx:
+        try:
+            xlsx_bytes = dataframe_to_xlsx(df)
+            st.download_button(
+                "Download submission.xlsx",
+                xlsx_bytes,
+                file_name="submission.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+                key=f"{key_prefix}_xlsx",
+            )
+        except ImportError:
+            st.caption("Install openpyxl to enable XLSX export.")
+
+
+def show_signal_bars(scores: dict) -> None:
+    st.markdown("**Signal Breakdown**")
+    for name, value in scores.items():
+        pct = max(0, min(100, int(value * 100)))
+        color = "#22c55e" if value >= 0.7 else "#3b82f6" if value >= 0.4 else "#6b7280"
+        st.markdown(
+            f"""
+            <div style="margin: 6px 0;">
+                <span style="width: 96px; display: inline-block; color: #94a3b8;">{name}</span>
+                <span style="display: inline-block; width: 150px; height: 8px; background: #1f2937; border-radius: 4px;">
+                    <span style="display: block; width: {pct}%; height: 8px; background: {color}; border-radius: 4px;"></span>
+                </span>
+                <span style="color: #e5e7eb; margin-left: 8px;">{value:.2f}</span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+
+def show_candidate_cards(ranked: list[dict], limit: int = 10) -> None:
+    medals = {0: "1", 1: "2", 2: "3"}
+    for i, result in enumerate(ranked[:limit]):
+        candidate = result["candidate"]
+        profile = candidate.get("profile", {})
+        signals = candidate.get("redrob_signals", {})
+        scores = result["scores"]
+        rank_label = medals.get(i, str(i + 1))
+        reasoning = generate_reasoning(candidate, result["score"], scores, i + 1)
+
+        title = profile.get("current_title", "?")
+        name = profile.get("anonymized_name", "?")
+        with st.expander(f"#{rank_label} {title} - {name} | Score: {result['score']:.4f}"):
+            left, right = st.columns([3, 2])
+            with left:
+                st.markdown(f"**Company:** {profile.get('current_company', '?')} ({profile.get('current_company_size', '?')})")
+                st.markdown(f"**Experience:** {profile.get('years_of_experience', '?')} years")
+                st.markdown(f"**Location:** {profile.get('location', '?')}, {profile.get('country', '?')}")
+                st.markdown(f"**Notice Period:** {signals.get('notice_period_days', '?')} days")
+                st.markdown(f"**Open to Work:** {'Yes' if signals.get('open_to_work_flag') else 'No'}")
+                st.markdown(f"**GitHub Score:** {signals.get('github_activity_score', 'N/A')}/100")
+                st.markdown(f"**Response Rate:** {signals.get('recruiter_response_rate', 0):.0%}")
+                st.markdown(f"**AI Reasoning:** {reasoning}")
+
+                skills = [
+                    s.get("name", "")
+                    for s in candidate.get("skills", [])
+                    if s.get("proficiency") in ("advanced", "expert")
+                ][:10]
+                if skills:
+                    st.markdown("**Top Skills:** " + " ".join(f"`{skill}`" for skill in skills))
+
+                show_signal_bars(scores)
+
+            with right:
+                categories = list(scores.keys())
+                values = [scores[k] for k in categories] + [scores[categories[0]]]
+                radar_categories = categories + [categories[0]]
+                fig = go.Figure(
+                    go.Scatterpolar(
+                        r=values,
+                        theta=radar_categories,
+                        fill="toself",
+                        line_color="#7c3aed",
+                        fillcolor="rgba(124, 58, 237, 0.2)",
+                    )
+                )
+                fig.update_layout(
+                    polar=dict(radialaxis=dict(visible=True, range=[0, 1])),
+                    showlegend=False,
+                    height=260,
+                    paper_bgcolor="rgba(0,0,0,0)",
+                    font_color="#94a3b8",
+                    margin=dict(l=20, r=20, t=20, b=20),
+                )
+                st.plotly_chart(fig, use_container_width=True)
+
+
+def active_ranked() -> list[dict] | None:
+    return st.session_state.get("ranked") or st.session_state.get("ranked_upload")
+
+
+col_logo, col_title = st.columns([1, 7])
 with col_logo:
     st.markdown("# 🎯")
 with col_title:
     st.markdown("# RecruitLens Ultra")
-    st.markdown("*AI-Powered Candidate Discovery | India.Runs Hackathon*")
-
+    st.markdown(
+        '<div class="rl-subtitle">AI-powered candidate discovery | India.Runs Hackathon | Team V4Vin</div>',
+        unsafe_allow_html=True,
+    )
 st.divider()
 
-# =============================================
-# SIDEBAR — Weight Sliders
-# =============================================
-st.sidebar.markdown("## ⚙️ Signal Weights")
-st.sidebar.markdown("Drag to customize ranking priorities")
+
+st.sidebar.markdown("## Signal Weights")
+st.sidebar.caption("Customize ranking priorities. Values are auto-normalized.")
 
 custom_weights = {
-    'skill':      st.sidebar.slider("🛠️ Skills Match", 0.0, 1.0, WEIGHTS['skill'], 0.05),
-    'semantic':   st.sidebar.slider("🔍 Semantic Fit", 0.0, 1.0, WEIGHTS['semantic'], 0.05),
-    'behavioral': st.sidebar.slider("📊 Behavioral Signals", 0.0, 1.0, WEIGHTS['behavioral'], 0.05),
-    'career':     st.sidebar.slider("🏢 Career Quality", 0.0, 1.0, WEIGHTS['career'], 0.05),
-    'experience': st.sidebar.slider("⏱️ Experience Fit", 0.0, 1.0, WEIGHTS['experience'], 0.05),
-    'location':   st.sidebar.slider("📍 Location", 0.0, 1.0, WEIGHTS['location'], 0.05),
-    'education':  st.sidebar.slider("🎓 Education", 0.0, 1.0, WEIGHTS['education'], 0.05),
+    "skill": st.sidebar.slider("Skills Match", 0.0, 1.0, float(WEIGHTS["skill"]), 0.05),
+    "semantic": st.sidebar.slider("Semantic Fit", 0.0, 1.0, float(WEIGHTS["semantic"]), 0.05),
+    "behavioral": st.sidebar.slider("Behavioral Signals", 0.0, 1.0, float(WEIGHTS["behavioral"]), 0.05),
+    "career": st.sidebar.slider("Career Quality", 0.0, 1.0, float(WEIGHTS["career"]), 0.05),
+    "experience": st.sidebar.slider("Experience Fit", 0.0, 1.0, float(WEIGHTS["experience"]), 0.05),
+    "location": st.sidebar.slider("Location", 0.0, 1.0, float(WEIGHTS["location"]), 0.05),
+    "education": st.sidebar.slider("Education", 0.0, 1.0, float(WEIGHTS["education"]), 0.05),
 }
 
 weight_total = sum(custom_weights.values())
 if weight_total > 0:
     custom_weights = {k: v / weight_total for k, v in custom_weights.items()}
-st.sidebar.markdown(f"*Weights auto-normalized. Total: {weight_total:.2f}*")
+st.sidebar.caption(f"Raw total: {weight_total:.2f}")
 
 st.sidebar.divider()
-st.sidebar.markdown("## 🔍 Filter Options")
-min_yoe = st.sidebar.slider("Min Years of Experience", 0, 20, 0)
-max_notice = st.sidebar.slider("Max Notice Period (days)", 0, 180, 180)
-only_open_to_work = st.sidebar.checkbox("Only 'Open to Work' candidates", False)
-only_indian = st.sidebar.checkbox("Only India-based candidates", False)
+st.sidebar.markdown("## Filters")
+filters = {
+    "min_yoe": st.sidebar.slider("Min Years Experience", 0, 20, 0),
+    "max_notice": st.sidebar.slider("Max Notice Period (days)", 0, 180, 180),
+    "only_otw": st.sidebar.checkbox("Only Open to Work", False),
+    "only_india": st.sidebar.checkbox("Only India-based", False),
+    "nl_query": "",
+}
 
-# =============================================
-# TABS
-# =============================================
-tab1, tab2, tab3, tab4 = st.tabs([
-    "🏆 Top Rankings",
-    "📤 Upload & Rank",
-    "📊 Score Breakdown",
-    "ℹ️ How It Works"
-])
+st.sidebar.divider()
+st.sidebar.markdown("## Natural Language Search")
+filters["nl_query"] = st.sidebar.text_input(
+    "Query",
+    placeholder="senior Python devs in Noida with 5+ years",
+)
 
-# =============================================
-# TAB 1: TOP RANKINGS (pre-loaded sample)
-# =============================================
+
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
+    [
+        "Top Rankings",
+        "Upload & Rank",
+        "Score Breakdown",
+        "Skill Gap Analysis",
+        "Bias Audit",
+        "How It Works",
+    ]
+)
+
+
 with tab1:
-    st.markdown("### 🎯 Rank Candidates Against the Senior AI Engineer JD")
+    st.markdown("### Rank Candidates Against the Senior AI Engineer JD")
+    sample_candidates = load_sample_candidates()
 
-    sample_file = Path("sample_candidates.json")
-    candidates_data = None
-
-    if sample_file.exists():
-        with open(sample_file) as f:
-            candidates_data = json.load(f)
-        st.success(f"✅ Pre-loaded {len(candidates_data)} sample candidates")
+    if sample_candidates:
+        st.success(f"Pre-loaded {len(sample_candidates)} sample candidates.")
+        st.session_state.setdefault("all_candidates", sample_candidates)
+        if st.button("Rank Sample Candidates", type="primary", use_container_width=True):
+            with st.spinner("Running RecruitLens Ultra pipeline..."):
+                ranked, meta = run_pipeline(sample_candidates, custom_weights, filters)
+            if ranked:
+                st.session_state["ranked"] = ranked
+                st.session_state["meta"] = meta
+                st.session_state["all_candidates"] = sample_candidates
+            else:
+                st.warning("No candidates matched the current filters.")
     else:
-        st.info("👆 Upload a candidate file in the 'Upload & Rank' tab, or add sample_candidates.json to the app directory.")
+        st.info("Upload candidates in the Upload & Rank tab, or add sample_candidates.json.")
 
-    if candidates_data and st.button("🚀 Rank Candidates", type="primary", use_container_width=True):
-        with st.spinner("Running RecruitLens Ultra pipeline..."):
-            progress = st.progress(0)
+    ranked = st.session_state.get("ranked")
+    if ranked:
+        meta = st.session_state.get("meta", {})
+        if meta.get("nl_filters"):
+            st.info(f"NL Search applied: {meta['nl_filters']} -> {meta.get('filtered', 0)} matches before honeypot removal")
 
-            # Filter
-            filtered = []
-            for c in candidates_data:
-                p = c.get('profile', {})
-                sig = c.get('redrob_signals', {})
-                if p.get('years_of_experience', 0) < min_yoe:
-                    continue
-                if sig.get('notice_period_days', 60) > max_notice:
-                    continue
-                if only_open_to_work and not sig.get('open_to_work_flag', False):
-                    continue
-                if only_indian and p.get('country', '').lower() not in ('india', ''):
-                    continue
-                filtered.append(c)
-
-            progress.progress(10)
-
-            # Semantic scoring
-            semantic_scores = build_tfidf_scorer(filtered)
-            progress.progress(40)
-
-            # Score all
-            scored = []
-            for i, c in enumerate(filtered):
-                cid = c['candidate_id']
-                is_hp, hp_reason = check_honeypot(c)
-                if is_hp:
-                    continue
-
-                scores = {
-                    'skill':      compute_skill_score(c),
-                    'semantic':   semantic_scores.get(cid, 0.0),
-                    'behavioral': compute_behavioral_score(c),
-                    'career':     compute_career_score(c),
-                    'experience': compute_experience_score(c),
-                    'location':   compute_location_score(c),
-                    'education':  compute_education_score(c),
-                }
-                # Apply custom weights
-                final = sum(custom_weights[k] * scores[k] for k in custom_weights)
-                scored.append({'candidate': c, 'score': final, 'scores': scores, 'cid': cid})
-
-            progress.progress(80)
-
-            # Sort and get top results
-            scored.sort(key=lambda x: x['score'], reverse=True)
-            top_n = scored[:min(100, len(scored))]
-            progress.progress(100)
-
-        st.success(f"✅ Ranked {len(filtered)} candidates! Showing top {len(top_n)}")
-
-        # Store in session
-        st.session_state['ranked'] = top_n
-        st.session_state['cid_map'] = {c['candidate_id']: c for c in filtered}
-
-    # Display ranked results
-    if 'ranked' in st.session_state:
-        ranked = st.session_state['ranked']
-
-        # Summary metrics
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("Candidates Ranked", len(ranked))
-        m2.metric("Top Score", f"{ranked[0]['score']:.3f}" if ranked else "N/A")
-        m3.metric("Avg Top-10 Score", f"{sum(r['score'] for r in ranked[:10]) / 10:.3f}" if len(ranked) >= 10 else "N/A")
-        m4.metric("Score Range", f"{ranked[0]['score']:.3f} – {ranked[-1]['score']:.3f}" if ranked else "N/A")
+        m2.metric("Top Score", f"{ranked[0]['score']:.4f}")
+        m3.metric("Honeypots Excluded", meta.get("honeypots", 0))
+        m4.metric("Avg Top-10 Score", f"{sum(r['score'] for r in ranked[:10]) / min(len(ranked), 10):.4f}")
 
-        # Score distribution chart
-        scores_list = [r['score'] for r in ranked[:50]]
-        fig = go.Figure(go.Bar(
-            x=list(range(1, len(scores_list)+1)),
-            y=scores_list,
-            marker_color=['#7c3aed' if i < 3 else '#3b82f6' if i < 10 else '#1e40af'
-                         for i in range(len(scores_list))],
-        ))
+        scores_list = [r["score"] for r in ranked[:50]]
+        fig = go.Figure(
+            go.Bar(
+                x=list(range(1, len(scores_list) + 1)),
+                y=scores_list,
+                marker_color=[
+                    "#7c3aed" if i < 3 else "#3b82f6" if i < 10 else "#1e40af"
+                    for i in range(len(scores_list))
+                ],
+            )
+        )
         fig.update_layout(
-            title="Score Distribution — Top 50",
-            xaxis_title="Rank", yaxis_title="Score",
-            plot_bgcolor='rgba(0,0,0,0)',
-            paper_bgcolor='rgba(0,0,0,0)',
-            font_color='#94a3b8',
+            title="Score Distribution - Top 50",
+            xaxis_title="Rank",
+            yaxis_title="Score",
+            plot_bgcolor="rgba(0,0,0,0)",
+            paper_bgcolor="rgba(0,0,0,0)",
+            font_color="#94a3b8",
+            height=320,
         )
         st.plotly_chart(fig, use_container_width=True)
 
-        # Candidate cards
-        st.markdown("### 🏆 Ranked Candidates")
-        show_n = st.selectbox("Show top", [10, 25, 50, 100], index=0)
-
-        for i, result in enumerate(ranked[:show_n]):
-            c = result['candidate']
-            p = c.get('profile', {})
-            sig = c.get('redrob_signals', {})
-            scores = result['scores']
-
-            medals = {0: "🥇", 1: "🥈", 2: "🥉"}
-            medal = medals.get(i, f"#{i+1}")
-
-            reasoning = generate_reasoning(c, result['score'], scores, i+1)
-
-            with st.expander(f"{medal} {p.get('current_title','?')} — {p.get('anonymized_name','?')} | Score: {result['score']:.3f}"):
-                col_left, col_right = st.columns([2, 1])
-
-                with col_left:
-                    st.markdown(f"**Company:** {p.get('current_company','?')} ({p.get('current_company_size','?')})")
-                    st.markdown(f"**Experience:** {p.get('years_of_experience','?')} years")
-                    st.markdown(f"**Location:** {p.get('location','?')}, {p.get('country','?')}")
-                    st.markdown(f"**Notice Period:** {sig.get('notice_period_days', '?')} days")
-                    st.markdown(f"**Open to Work:** {'✅' if sig.get('open_to_work_flag') else '❌'}")
-                    st.markdown(f"**GitHub Score:** {sig.get('github_activity_score','N/A')}/100")
-                    st.markdown(f"**Response Rate:** {sig.get('recruiter_response_rate', 0):.0%}")
-                    st.markdown(f"**🤖 AI Reasoning:** *{reasoning}*")
-
-                    # Skills tags
-                    skills_list = [s['name'] for s in c.get('skills', [])
-                                  if s.get('proficiency') in ('advanced','expert')][:8]
-                    if skills_list:
-                        st.markdown("**Top Skills:** " + " · ".join(f"`{s}`" for s in skills_list))
-
-                with col_right:
-                    # Radar chart of scores
-                    cats = list(scores.keys())
-                    vals = [scores[k] for k in cats] + [scores[cats[0]]]
-                    cats_display = cats + [cats[0]]
-
-                    fig_radar = go.Figure(go.Scatterpolar(
-                        r=vals, theta=cats_display,
-                        fill='toself',
-                        line_color='#7c3aed',
-                        fillcolor='rgba(124, 58, 237, 0.2)',
-                    ))
-                    fig_radar.update_layout(
-                        polar=dict(radialaxis=dict(visible=True, range=[0, 1])),
-                        showlegend=False,
-                        height=250,
-                        paper_bgcolor='rgba(0,0,0,0)',
-                        font_color='#94a3b8',
-                    )
-                    st.plotly_chart(fig_radar, use_container_width=True)
-
-        # Export
+        show_n = st.selectbox("Show top candidates", [5, 10, 25, 50, 100], index=1)
+        show_candidate_cards(ranked, show_n)
         st.divider()
-        col_exp1, col_exp2 = st.columns(2)
-        with col_exp1:
-            export_data = []
-            for i, r in enumerate(ranked[:100]):
-                c = r['candidate']
-                export_data.append({
-                    'candidate_id': c['candidate_id'],
-                    'rank': i + 1,
-                    'score': f"{r['score']:.4f}",
-                    'reasoning': generate_reasoning(c, r['score'], r['scores'], i+1)
-                })
-            df_export = pd.DataFrame(export_data)
-            csv_str = df_export.to_csv(index=False)
-            st.download_button(
-                "📥 Download submission.csv",
-                csv_str,
-                file_name="submission.csv",
-                mime="text/csv",
-                use_container_width=True
-            )
+        show_downloads(ranked, "sample")
 
-# =============================================
-# TAB 2: UPLOAD & RANK
-# =============================================
+
 with tab2:
-    st.markdown("### 📤 Upload Your Own Candidate File")
-    st.info("Upload a JSON or JSONL file with candidate profiles following the Redrob schema.")
+    st.markdown("### Upload Your Own Candidate File")
+    st.info("Upload JSON or JSONL candidate data following the Redrob schema.")
 
-    uploaded = st.file_uploader("Choose candidate file", type=['json', 'jsonl'])
+    uploaded = st.file_uploader("Choose candidate file", type=["json", "jsonl"])
     if uploaded:
         try:
-            content = uploaded.read().decode('utf-8')
-            if uploaded.name.endswith('.jsonl'):
-                candidates_upload = [json.loads(line) for line in content.strip().split('\n') if line.strip()]
+            uploaded_candidates = parse_uploaded_candidates(uploaded)
+            st.session_state["uploaded_candidates"] = uploaded_candidates
+            st.session_state["all_candidates"] = uploaded_candidates
+            st.success(f"Loaded {len(uploaded_candidates)} candidates from {uploaded.name}.")
+        except Exception as exc:
+            st.error(f"Error loading file: {exc}")
+
+    if "uploaded_candidates" in st.session_state:
+        if st.button("Rank Uploaded Candidates", type="primary"):
+            with st.spinner("Ranking uploaded candidates..."):
+                ranked_upload, meta_upload = run_pipeline(
+                    st.session_state["uploaded_candidates"],
+                    custom_weights,
+                    filters,
+                )
+            if ranked_upload:
+                st.session_state["ranked_upload"] = ranked_upload
+                st.session_state["meta_upload"] = meta_upload
+                st.success(f"Done. Honeypots excluded: {meta_upload.get('honeypots', 0)}.")
             else:
-                candidates_upload = json.loads(content)
-                if isinstance(candidates_upload, dict):
-                    candidates_upload = [candidates_upload]
+                st.warning("No candidates matched the current filters.")
 
-            st.success(f"✅ Loaded {len(candidates_upload)} candidates from {uploaded.name}")
+    ranked_upload = st.session_state.get("ranked_upload")
+    if ranked_upload:
+        meta_upload = st.session_state.get("meta_upload", {})
+        if meta_upload.get("nl_filters"):
+            st.info(f"NL Search applied: {meta_upload['nl_filters']} -> {meta_upload.get('filtered', 0)} matches before honeypot removal")
+        show_candidate_cards(ranked_upload, 10)
+        st.divider()
+        show_downloads(ranked_upload, "upload")
 
-            if st.button("🚀 Rank Uploaded Candidates", type="primary"):
-                with st.spinner("Ranking..."):
-                    semantic_scores_up = build_tfidf_scorer(candidates_upload)
-                    scored_up = []
-                    honeypot_up = 0
-                    for c in candidates_upload:
-                        cid = c['candidate_id']
-                        is_hp, _ = check_honeypot(c)
-                        if is_hp:
-                            honeypot_up += 1
-                            continue
-                        scores = {
-                            'skill': compute_skill_score(c),
-                            'semantic': semantic_scores_up.get(cid, 0.0),
-                            'behavioral': compute_behavioral_score(c),
-                            'career': compute_career_score(c),
-                            'experience': compute_experience_score(c),
-                            'location': compute_location_score(c),
-                            'education': compute_education_score(c),
-                        }
-                        final = sum(custom_weights[k] * scores[k] for k in custom_weights)
-                        scored_up.append({'candidate': c, 'score': final, 'scores': scores, 'cid': cid})
 
-                    scored_up.sort(key=lambda x: x['score'], reverse=True)
-                    top_up = scored_up[:100]
-
-                st.success(f"✅ Ranked! Honeypots excluded: {honeypot_up}")
-
-                result_rows = []
-                for i, r in enumerate(top_up):
-                    c = r['candidate']
-                    result_rows.append({
-                        'rank': i+1,
-                        'candidate_id': c['candidate_id'],
-                        'score': f"{r['score']:.4f}",
-                        'title': c.get('profile', {}).get('current_title', ''),
-                        'yoe': c.get('profile', {}).get('years_of_experience', ''),
-                        'location': c.get('profile', {}).get('location', ''),
-                        'reasoning': generate_reasoning(c, r['score'], r['scores'], i+1)
-                    })
-
-                df_up = pd.DataFrame(result_rows)
-                st.dataframe(df_up, use_container_width=True)
-
-                csv_up = df_up[['candidate_id','rank','score','reasoning']].to_csv(index=False)
-                st.download_button("📥 Download submission.csv", csv_up,
-                                  file_name="submission.csv", mime="text/csv")
-        except Exception as e:
-            st.error(f"Error loading file: {e}")
-
-# =============================================
-# TAB 3: SCORE BREAKDOWN
-# =============================================
 with tab3:
-    st.markdown("### 📊 Weight & Score Analysis")
-
-    # Show weight breakdown
+    st.markdown("### Weight & Score Analysis")
     fig_weights = px.pie(
         values=list(custom_weights.values()),
         names=list(custom_weights.keys()),
         title="Current Signal Weights",
-        color_discrete_sequence=px.colors.sequential.Purples_r
+        color_discrete_sequence=px.colors.sequential.Purples_r,
     )
-    fig_weights.update_layout(paper_bgcolor='rgba(0,0,0,0)', font_color='#94a3b8')
+    fig_weights.update_layout(paper_bgcolor="rgba(0,0,0,0)", font_color="#94a3b8")
     st.plotly_chart(fig_weights, use_container_width=True)
 
-    if 'ranked' in st.session_state and st.session_state['ranked']:
-        ranked = st.session_state['ranked']
-        # Show average scores by signal for top 10 vs bottom 10
-        top10_avgs = {k: sum(r['scores'].get(k,0) for r in ranked[:10]) / 10 for k in WEIGHTS}
-        bot10_avgs = {k: sum(r['scores'].get(k,0) for r in ranked[-10:]) / 10 for k in WEIGHTS}
-
+    ranked_any = active_ranked()
+    if ranked_any and len(ranked_any) >= 2:
+        compare_n = min(10, len(ranked_any))
+        top_avg = {
+            k: sum(r["scores"].get(k, 0) for r in ranked_any[:compare_n]) / compare_n
+            for k in WEIGHTS
+        }
+        bottom_avg = {
+            k: sum(r["scores"].get(k, 0) for r in ranked_any[-compare_n:]) / compare_n
+            for k in WEIGHTS
+        }
         fig_compare = go.Figure()
-        fig_compare.add_trace(go.Bar(name='Top 10', x=list(WEIGHTS.keys()),
-                                     y=list(top10_avgs.values()), marker_color='#7c3aed'))
-        fig_compare.add_trace(go.Bar(name='Bottom 10', x=list(WEIGHTS.keys()),
-                                     y=list(bot10_avgs.values()), marker_color='#374151'))
+        fig_compare.add_trace(
+            go.Bar(name=f"Top {compare_n}", x=list(WEIGHTS.keys()), y=list(top_avg.values()), marker_color="#7c3aed")
+        )
+        fig_compare.add_trace(
+            go.Bar(name=f"Bottom {compare_n}", x=list(WEIGHTS.keys()), y=list(bottom_avg.values()), marker_color="#374151")
+        )
         fig_compare.update_layout(
-            title="Top 10 vs Bottom 10 — Average Scores per Signal",
-            barmode='group',
-            paper_bgcolor='rgba(0,0,0,0)',
-            plot_bgcolor='rgba(0,0,0,0)',
-            font_color='#94a3b8',
+            title="Top vs Bottom - Signal Scores",
+            barmode="group",
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+            font_color="#94a3b8",
         )
         st.plotly_chart(fig_compare, use_container_width=True)
     else:
-        st.info("Run ranking in Tab 1 first to see breakdown analysis.")
+        st.info("Run ranking first to see score breakdowns.")
 
-# =============================================
-# TAB 4: HOW IT WORKS
-# =============================================
+
 with tab4:
-    st.markdown("### 🧠 RecruitLens Ultra — Architecture")
-    st.markdown("""
-    **RecruitLens Ultra** is a 7-signal multi-layer candidate ranking engine built for the Redrob Hackathon.
+    st.markdown("### Skill Gap Analysis")
+    st.markdown("What skills does the candidate pool have compared with the JD?")
 
-    #### Pipeline:
-    ```
-    candidates.jsonl (100K profiles)
-         │
-         ▼
-    🛡️  HONEYPOT DETECTION (5 checks)
-         │  ← Removes fake/impossible profiles
-         ▼
-    📊  7-SIGNAL SCORING ENGINE
-         ├── 🛠️ Skills Match (30%)    — Trust-multiplied: endorsements + duration + assessment
-         ├── 🔍 Semantic Fit (18%)    — TF-IDF similarity to JD
-         ├── 📈 Behavioral (18%)      — 23 Redrob signals: availability, engagement, reliability
-         ├── 🏢 Career Quality (15%)  — Product co. experience, growth, anti-consulting
-         ├── ⏱️ Experience Fit (10%)  — Bell-curve around JD's 5-9yr sweet spot
-         ├── 📍 Location (5%)         — Pune/Noida preferred, India-wide acceptable
-         └── 🎓 Education (4%)        — Tier 1 institution bonus, relevant field
-         │
-         ▼
-    🔢  WEIGHTED AGGREGATION
-         │
-         ▼
-    ✍️  REASONING GENERATION (per candidate, no hallucination)
-         │
-         ▼
-    📄  submission.csv (Top 100, ranked 1-100)
-    ```
+    all_candidates = st.session_state.get("all_candidates")
+    if all_candidates:
+        gap = analyze_skill_gap(all_candidates)
+        st.caption(f"Candidates analyzed: {gap['total_candidates_analyzed']}")
 
-    #### Why we beat keyword-only systems:
-    - **Trust multiplier** on skills: a skill needs endorsements + duration + assessment score to count
-    - **Honeypot detection**: 5 checks catch impossible profiles the JD warns about
-    - **Behavioral gating**: great-on-paper but inactive candidates are down-weighted
-    - **Career quality**: consulting-only backgrounds penalized as JD explicitly requests
-    - **Experience curve**: over-qualified candidates slightly penalized (JD: "if you want stable, this isn't it")
-    """)
-
-    st.markdown("#### 📋 Submission Format")
-    sample_df = pd.DataFrame({
-        'candidate_id': ['CAND_0042871', 'CAND_0019884', 'CAND_0091235'],
-        'rank': [1, 2, 3],
-        'score': [0.987, 0.973, 0.962],
-        'reasoning': [
-            'Senior AI Engineer with 7yr; strong embeddings + FAISS skills; actively looking, notice 14 days.',
-            '6yr applied ML; shipped vector search at product co; strong GitHub (82/100), India-based.',
-            'ML Engineer 8yr; NLP + retrieval background; concern: notice period 120 days.',
+        coverage_rows = [
+            {
+                "Skill": skill,
+                "Coverage %": data["coverage_pct"],
+                "Advanced %": data["advanced_pct"],
+                "Status": "Gap" if data["coverage_pct"] < 20 else "Low" if data["coverage_pct"] < 50 else "Good",
+            }
+            for skill, data in gap["required_coverage"].items()
         ]
-    })
-    st.dataframe(sample_df, use_container_width=True)
+        df_coverage = pd.DataFrame(coverage_rows).sort_values("Coverage %")
+        st.dataframe(df_coverage, use_container_width=True, hide_index=True)
+
+        if gap["critical_gaps"]:
+            st.error("Critical skill gaps: " + ", ".join(gap["critical_gaps"]))
+
+        st.markdown("#### Top 20 Skills in Candidate Pool")
+        skills_df = pd.DataFrame(gap["top_skills_in_pool"], columns=["Skill", "Candidate Count"])
+        fig_skills = px.bar(
+            skills_df,
+            x="Candidate Count",
+            y="Skill",
+            orientation="h",
+            title="Most Common Skills in Pool",
+            color="Candidate Count",
+            color_continuous_scale="Purples",
+        )
+        fig_skills.update_layout(
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+            font_color="#94a3b8",
+            height=520,
+        )
+        st.plotly_chart(fig_skills, use_container_width=True)
+    else:
+        st.info("Upload or rank candidates first to see skill gap analysis.")
+
+
+with tab5:
+    st.markdown("### Bias Audit Dashboard")
+    st.markdown("Distribution analysis for the top-ranked candidates.")
+
+    ranked_any = active_ranked()
+    if ranked_any:
+        top_n = ranked_any[:50]
+        locations = [r["candidate"].get("profile", {}).get("country", "Unknown") or "Unknown" for r in top_n]
+        loc_counts = pd.Series(locations).value_counts().reset_index()
+        loc_counts.columns = ["Country", "Count"]
+        fig_loc = px.pie(
+            loc_counts,
+            values="Count",
+            names="Country",
+            title="Top 50 - Country Distribution",
+            color_discrete_sequence=px.colors.sequential.Purples_r,
+        )
+        fig_loc.update_layout(paper_bgcolor="rgba(0,0,0,0)", font_color="#94a3b8")
+
+        yoe_values = [r["candidate"].get("profile", {}).get("years_of_experience", 0) for r in top_n]
+        fig_yoe = px.histogram(
+            x=yoe_values,
+            nbins=10,
+            title="Top 50 - Experience Distribution",
+            labels={"x": "Years of Experience", "y": "Count"},
+            color_discrete_sequence=["#7c3aed"],
+        )
+        fig_yoe.update_layout(
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+            font_color="#94a3b8",
+        )
+
+        consulting = {"tcs", "infosys", "wipro", "accenture", "cognizant", "capgemini", "hcl", "tech mahindra"}
+        company_types = []
+        for result in top_n:
+            company = result["candidate"].get("profile", {}).get("current_company", "").lower()
+            company_types.append("Consulting" if any(c in company for c in consulting) else "Product/Startup")
+        type_counts = pd.Series(company_types).value_counts().reset_index()
+        type_counts.columns = ["Type", "Count"]
+        fig_company = px.bar(
+            type_counts,
+            x="Type",
+            y="Count",
+            title="Top 50 - Company Type",
+            color_discrete_sequence=["#7c3aed", "#3b82f6"],
+        )
+        fig_company.update_layout(
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+            font_color="#94a3b8",
+        )
+
+        col_audit_1, col_audit_2 = st.columns(2)
+        with col_audit_1:
+            st.plotly_chart(fig_loc, use_container_width=True)
+        with col_audit_2:
+            st.plotly_chart(fig_yoe, use_container_width=True)
+        st.plotly_chart(fig_company, use_container_width=True)
+
+        corr_data = pd.DataFrame(
+            {
+                "Years Experience": yoe_values,
+                "Score": [r["score"] for r in top_n],
+                "Company": [r["candidate"].get("profile", {}).get("current_company", "?") for r in top_n],
+            }
+        )
+        fig_scatter = px.scatter(
+            corr_data,
+            x="Years Experience",
+            y="Score",
+            hover_name="Company",
+            title="Experience vs Score - Top 50",
+            color="Score",
+            color_continuous_scale="Purples",
+        )
+        fig_scatter.update_layout(
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+            font_color="#94a3b8",
+        )
+        st.plotly_chart(fig_scatter, use_container_width=True)
+    else:
+        st.info("Run ranking first to see bias audit.")
+
+
+with tab6:
+    st.markdown("### RecruitLens Ultra Architecture")
+    st.markdown(
+        """
+        **RecruitLens Ultra** is a 7-signal candidate ranking engine for the
+        Senior AI Engineer JD. It combines deterministic profile scoring,
+        honeypot filtering, TF-IDF semantic fit, recruiter behavior signals,
+        and concise explainability.
+        """
+    )
+    st.code(
+        """
+candidates.jsonl
+  -> honeypot detection
+  -> skill, semantic, behavioral, career, experience, location, education scoring
+  -> weighted aggregation
+  -> deterministic top-100 ranking
+  -> reasoning generation
+  -> submission.csv
+        """,
+        language="text",
+    )
+
+    features = [
+        ("Trust multiplier", "Skills are weighted by endorsements, duration, proficiency, and assessments."),
+        ("Honeypot detection", "Impossible timelines, suspicious skills, and ghost profiles are filtered."),
+        ("Behavioral gating", "Candidates who are active and reachable get appropriate lift."),
+        ("Career quality", "Product-company and growth signals are rewarded; consulting-only backgrounds are penalized."),
+        ("Natural language search", "Queries such as 'senior Python devs in Noida with 5+ years' become filters."),
+        ("Skill gap analysis", "Shows missing JD-critical skills across the loaded talent pool."),
+        ("Bias audit", "Displays location, experience, and company-type distributions among top candidates."),
+    ]
+    for name, description in features:
+        st.markdown(f"**{name}:** {description}")
+
+    st.markdown("#### Submission Format Sample")
+    sample_df = pd.DataFrame(
+        {
+            "candidate_id": ["CAND_0071974", "CAND_0081846", "CAND_0018499"],
+            "rank": [1, 2, 3],
+            "score": ["0.8623", "0.8309", "0.8028"],
+            "reasoning": [
+                "Senior AI Engineer at Netflix (7.8yr); skills: LoRA, Weaviate, PEFT; experience in JD sweet-spot.",
+                "Lead AI Engineer at Razorpay (6.7yr); skills: Information Retrieval, LlamaIndex, pgvector.",
+                "Senior Machine Learning Engineer at Zomato (7.2yr); skills: Weaviate, Recommendation Systems, Pinecone.",
+            ],
+        }
+    )
+    st.dataframe(sample_df, use_container_width=True, hide_index=True)
